@@ -155,6 +155,11 @@ jobs:
             fixtures/form-value.pdf
             fixtures/attachment.pdf
             fixtures/encrypted.pdf
+            fixtures/partial-line.pdf
+            fixtures/thick-line.pdf
+            fixtures/ink-annotation.pdf
+            fixtures/scan-box.pdf
+            fixtures/scan-ocr-box.pdf
           fail-on: any
       - name: Assert exclude left exactly the clean fixtures
         env:
@@ -162,7 +167,7 @@ jobs:
           FINDINGS: ${{ steps.excluded.outputs.findings }}
           MATCHED: ${{ steps.excluded.outputs.matched }}
         run: |
-          test "$FILES" -eq 4
+          test "$FILES" -eq 6
           test "$FINDINGS" -eq 0
           test "$MATCHED" = "false"
       # an encrypted PDF is unverifiable: the step must exit 2
