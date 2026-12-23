@@ -52,7 +52,7 @@ jobs:
     permissions: contents: read  # the action needs no token
     steps:
       - uses: actions/checkout@v4
-      - uses: Gjusev/redaction-ci@v0.2.1
+      - uses: Gjusev/redaction-ci@v0.3.0
         with:
           paths: |
             contracts/**/*.pdf
@@ -71,13 +71,14 @@ reproducibility (see [releases](#releases)).
 
 | Type | Severity | Meaning |
 | --- | --- | --- |
-| `covered-text` | **confirmed** | Extractable text sits under a later-drawn, opaque, dark filled box, the classic "x-ray" redaction. |
+| `covered-text` | **confirmed** | Text that can be copied although the page shows a dark patch there: a box, a pen stroke, a stamp, a picture or an annotation on top, or black text on a black box (the "black highlighter" of a word processor). Measured letter by letter, so a box over one name in a long line counts. |
+| `covered-image` | **confirmed** | A scan with a box drawn over it: the picture underneath is untouched. A warning if the picture fills less than half the page. |
 | `unapplied-redaction` | **confirmed** | A redaction annotation is present but the underlying text is still extractable: the redaction was marked, never applied. |
 | `incremental-leftover` | **confirmed*** | The file was saved incrementally after "redacting": earlier revisions are still in the file, and re-scanning them finds the leak. |
 | `invisible-text` | warning | Text with PDF render mode 3 or fill opacity ≤ 0.05 that does **not** sit on a placed image. Invisible spans overlapping an image are the OCR layer of a searchable scan and are not flagged. |
 | `camouflaged-text` | warning | Text painted the same colour as the box behind it (black-on-black, either paint order) or near-white on the white page: invisible to viewers, extractable by tools. |
 | `off-page-text` | warning | Text entirely outside the visible page: never rendered, recoverable by unclipped extractors. |
-| `image-covered-text` | warning | Extractable text under a placed, opaque image (screenshot over live text). Paint order is not verified, so this stays a warning. |
+| `image-covered-text` | warning | Text under a picture that is not a flat patch, so the tool cannot tell which one is on top. |
 | `form-value` | warning | AcroForm fields that still carry values. |
 | `attachment` | warning | Embedded file attachments shipping whole extra documents inside the PDF. |
 | image-only pages | listed only | Pages with no extractable text at all (scans without OCR). Listed in the job summary; never fails the build. |
@@ -86,6 +87,15 @@ reproducibility (see [releases](#releases)).
 only warnings.
 
 ### How the detection works
+
+The tool compares what you see with what the file contains. It renders each
+page, looks at the spot of every letter, and asks: can this be copied, but is
+there only a dark patch on the page? For scans it does the same with the
+picture: is there ink in it where the page shows a box? No OCR is involved.
+
+On [1,000 generated PDFs](benchmark/README.md) it finds all 500 bad redactions
+and reports none of the 500 clean files. I made those files myself, so read
+the notes there before you trust the number.
 
 - **Paint order matters.** A box only "hides" text if it is drawn *after*
   the text in the content stream (`seqno` comparison). Dark panels with
@@ -135,7 +145,7 @@ findings, 2 on scan errors).
 off-page and image-covered text, form values and attachments):
 
 ```yaml
-      - uses: Gjusev/redaction-ci@v0.2.1
+      - uses: Gjusev/redaction-ci@v0.3.0
         with:
           fail-on: any
 ```
@@ -143,7 +153,7 @@ off-page and image-covered text, form values and attachments):
 **Comment the findings on the PR instead of failing** (or as well as):
 
 ```yaml
-      - uses: Gjusev/redaction-ci@v0.2.1
+      - uses: Gjusev/redaction-ci@v0.3.0
         id: redaction
         continue-on-error: true
       - if: github.event_name == 'pull_request' && steps.redaction.outputs.matched == 'true'
@@ -161,7 +171,7 @@ off-page and image-covered text, form values and attachments):
 **Machine-readable output** for downstream tooling:
 
 ```yaml
-      - uses: Gjusev/redaction-ci@v0.2.1
+      - uses: Gjusev/redaction-ci@v0.3.0
         id: redaction
         continue-on-error: true
         with:
@@ -189,16 +199,16 @@ The scan step's stdout is then a single JSON document (`findings`,
 
 Read this section before trusting a green check with your life.
 
-- **Scanned/image PDFs without an OCR layer are not verified.** If the
-  "redacted" page is a bitmap with no text at all, there is nothing to
-  check. OCR-based verification is deliberately out of scope: a wrong
-  OCR-based "all clear" is worse than an honest "cannot verify". (A scan
-  *with* an OCR layer is verified through that layer, which is exactly
-  what an attacker would extract.)
-- **Image-over-text is a warning tier.** Text under a placed image is
-  flagged by geometry only (the extraction API does not expose image
-  paint order), so a caption drawn over a photo can also trigger it. It
-  never fails a build under the default `fail-on: confirmed`.
+- **A correct redaction can still leak a name.** The width of the black box
+  and the exact position of the letters around it narrow down what was there.
+  [Bland, Iyer and Levchenko (2022)](https://arxiv.org/abs/2206.02285)
+  recovered names this way from real documents. This tool does not measure it.
+  Make the box wider than the text, or replace the name before you export.
+- **Scans are compared, not read.** A box over a scan is found. A blurred or
+  pixelated name inside the picture is not, and neither is a scan that was
+  placed rotated or mirrored inside its page. (A page with a rotation setting
+  is fine.)
+- **White boxes** are not flagged by default.
 - **Detection is heuristic.** Paint order, fill colour, opacity and
   overlap are strong signals, not proof. Unusual colour spaces (spot
   colours, ICC) can produce false negatives; CMYK luminance is
@@ -239,6 +249,18 @@ pinned in `requirements.txt`) rather than a `docker://` container:
   v0 fixes and features automatically.
 - Changes, including breaking ones, are documented in
   [CHANGELOG.md](CHANGELOG.md).
+
+## Related work
+
+- [x-ray](https://github.com/freelawproject/x-ray) by the Free Law Project
+  finds text under rectangles in court documents. Its test files showed me two
+  cases I had missed.
+- M. Bland, A. Iyer, K. Levchenko: [Story Beyond the Eye: Glyph Positions Break
+  PDF Text Redaction](https://arxiv.org/abs/2206.02285), 2022. They found more
+  than 6,000 redactions with the text still underneath in public documents.
+- A. Kumar: [The Illusion of Visual Erasure](https://arxiv.org/abs/2612.30426),
+  preprint, December 2026. The pen tools of Edge and iOS leave the text in the
+  file. That is why v0.3.0 looks at the rendered page.
 
 ## Support
 

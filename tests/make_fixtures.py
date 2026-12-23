@@ -70,7 +70,7 @@ def _save(doc: "pymupdf.Document", out: Path) -> None:
             "modDate": "D:20261029000000Z",
         }
     )
-    doc.save(out)
+    doc.save(out, deflate=True)
     doc.close()
 
 
@@ -171,6 +171,91 @@ def white_redraw(out: Path) -> None:
     _save(doc, out)
 
 
+LONG_LINE = "The parties agree that Alex Example receives 84,000 EUR per year, paid in twelve equal parts."
+
+
+def _long_line(page: "pymupdf.Page", **kwargs) -> pymupdf.Rect:
+    page.insert_text((60, 300), LONG_LINE, fontsize=11, **kwargs)
+    return pymupdf.Rect(page.search_for("Alex Example")[0])
+
+
+def _scan(ocr: bool = False) -> tuple:
+    """A page that is only a picture of the long line, like a scanner makes."""
+    src = pymupdf.open()
+    page = src.new_page(width=595, height=842)
+    rect = _long_line(page)
+    doc = pymupdf.open()
+    scan = doc.new_page(width=595, height=842)
+    scan.insert_image(scan.rect, stream=page.get_pixmap(dpi=120, colorspace=pymupdf.csGRAY).tobytes("png"))
+    if ocr:
+        _long_line(scan, render_mode=3)
+    return doc, scan, rect
+
+
+def partial_line(out: Path) -> None:
+    # The usual case: a box over one name inside a long line.
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.draw_rect(_long_line(page), fill=(0, 0, 0), color=None)
+    _save(doc, out)
+
+
+def thick_line(out: Path) -> None:
+    # A thick stroke has no fill, but it hides text just the same.
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    r = _long_line(page)
+    y = (r.y0 + r.y1) / 2
+    page.draw_line((r.x0, y), (r.x1, y), color=(0, 0, 0), width=r.height + 2)
+    _save(doc, out)
+
+
+def ink_annotation(out: Path) -> None:
+    # What the pen of a PDF viewer leaves behind: a removable annotation.
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    r = _long_line(page)
+    y = (r.y0 + r.y1) / 2
+    annot = page.add_ink_annot([[(r.x0, y), (r.x1, y)]])
+    annot.set_colors(stroke=(0, 0, 0))
+    annot.set_border(width=r.height + 2)
+    annot.update()
+    _save(doc, out)
+
+
+def scan_box(out: Path) -> None:
+    doc, page, rect = _scan()
+    page.draw_rect(rect, fill=(0, 0, 0), color=None)
+    _save(doc, out)
+
+
+def scan_ocr_box(out: Path) -> None:
+    doc, page, rect = _scan(ocr=True)
+    page.draw_rect(rect, fill=(0, 0, 0), color=None)
+    _save(doc, out)
+
+
+def scan_burned(out: Path) -> None:
+    # Done right: the box is part of the picture, nothing is left under it.
+    src = pymupdf.open()
+    page = src.new_page(width=595, height=842)
+    page.draw_rect(_long_line(page), fill=(0, 0, 0), color=None)
+    doc = pymupdf.open()
+    scan = doc.new_page(width=595, height=842)
+    scan.insert_image(scan.rect, stream=page.get_pixmap(dpi=120, colorspace=pymupdf.csGRAY).tobytes("png"))
+    _save(doc, out)
+
+
+def marker_multiply(out: Path) -> None:
+    # A green marker pen blends in: the text stays readable, nothing is hidden.
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    annot = page.add_highlight_annot(_long_line(page))
+    annot.set_colors(stroke=(0, 1, 0))
+    annot.update()
+    _save(doc, out)
+
+
 def stacked_boxes(out: Path) -> None:
     doc = pymupdf.open()
     page = _new_page(doc)
@@ -204,7 +289,7 @@ def incremental_leftover(out: Path) -> None:
     doc = pymupdf.open()
     page = _new_page(doc)
     page.draw_rect(SECRET_RECT, fill=(0, 0, 0), color=None)
-    doc.save(out)
+    doc.save(out, deflate=True)
     doc.close()
     # Revision 2 (incremental): the redaction is applied properly, but the
     # earlier revision stays in the file and still contains the secret.
@@ -238,6 +323,13 @@ FIXTURES = {
     "form-value.pdf": form_value,
     "attachment.pdf": attachment,
     "incremental-leftover.pdf": incremental_leftover,
+    "partial-line.pdf": partial_line,
+    "thick-line.pdf": thick_line,
+    "ink-annotation.pdf": ink_annotation,
+    "scan-box.pdf": scan_box,
+    "scan-ocr-box.pdf": scan_ocr_box,
+    "scan-burned.pdf": scan_burned,
+    "marker-multiply.pdf": marker_multiply,
 }
 
 

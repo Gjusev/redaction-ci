@@ -33,8 +33,17 @@ Failure modes detected per page:
    findings. Severity ``confirmed`` when the earlier revision has a
    confirmed finding, else ``warning``.
 
-Pages that contain no text at all (scans, image-only PDFs) are listed as
-informational: verifying them needs OCR, which is out of scope.
+10. ``covered-image`` -- a scan whose picture still has content where the
+   page shows a dark box: the box was drawn over the picture, the pixels
+   under it are intact. Severity ``confirmed`` when the picture fills at
+   least half the page, else ``warning``.
+
+Checks 1 and 10 compare what a reader sees (the rendered page) with what
+the file contains, so they do not depend on how the cover was made: filled
+box, pen stroke, stamp, picture or annotation.
+
+Pages that contain no text at all (scans, image-only PDFs) are also listed
+as informational: reading them would need OCR, which is out of scope.
 
 Exit codes:
     0  no findings matched the --fail-on policy
@@ -47,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import re
 import sys
@@ -56,11 +66,12 @@ from typing import Sequence
 
 import pymupdf
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 DEFAULT_PATHS = "**/*.pdf"
 
 KIND_COVERED = "covered-text"
+KIND_COVERED_IMAGE = "covered-image"
 KIND_UNAPPLIED = "unapplied-redaction"
 KIND_INVISIBLE = "invisible-text"
 KIND_CAMOUFLAGE = "camouflaged-text"
@@ -72,6 +83,7 @@ KIND_INCREMENTAL = "incremental-leftover"
 
 KIND_TITLES = {
     KIND_COVERED: "Fake redaction: text recoverable under box",
+    KIND_COVERED_IMAGE: "Fake redaction: picture intact under box",
     KIND_UNAPPLIED: "Redaction annotation never applied",
     KIND_INVISIBLE: "Invisible text layer (render mode 3 / zero opacity)",
     KIND_CAMOUFLAGE: "Camouflaged text (same colour as its background)",
@@ -110,6 +122,61 @@ PALE_LUMA = 0.9
 #: Fraction of an invisible span that must overlap a placed image for the
 #: span to count as the OCR layer of a scan.
 OCR_OVERLAP = 0.5
+
+
+#: Pixels per point when a page is rendered to see what a reader sees.
+RENDER_ZOOM = 2.0
+
+#: Seconds one PDF may take.
+FILE_TIMEOUT = 120
+
+#: Very large pages are rendered smaller, to at most this many pixels.
+MAX_PIXELS = 6_000_000
+
+#: A region whose grey values (0..255) stay within this range shows no
+#: letter: it is one flat colour.
+FLAT_RANGE = 12
+
+#: Letters darker or lighter than their surroundings by this much are
+#: readable, whatever was painted over them (e.g. a "multiply" marker).
+READABLE_RANGE = 50
+
+#: Grey range that counts as ink inside a scan. Higher, because paper has
+#: shadows and noise.
+INK_RANGE = 100
+
+#: A covering must hide at least this many letters or digits. One can be a
+#: coincidence (a rule through a table cell).
+MIN_HIDDEN_CHARS = 2
+
+#: Black text on a box at most this bright is a redaction attempt (the
+#: "black highlighter" of a word processor), not a design choice.
+BLACK_LUMA = 0.15
+
+#: Tile side (points) used to compare a scan with the rendered page, and the
+#: margin around it that must be dark too, so the edge of a box never counts.
+TILE = 4.0
+TILE_MARGIN = 1.0
+
+#: Hidden, inked tiles needed before a covered picture is reported.
+MIN_HIDDEN_TILES = 4
+
+#: Paper is bright: only pictures with at least this median luminance are
+#: treated as scans or screenshots of a document.
+PAPER_LUMA = 0.75
+
+
+#: Words a redaction tool prints on its own boxes. They replace the removed
+#: text, so finding them under or on a box is not a leak.
+LABEL = re.compile(
+    r"(redacted|redaction|privileged?|confidential|sealed|withheld|deleted|personal data|geschw(ä|ae)rzt"
+    r"|(ex\.?|exemption)?\s*\(?b\)?\s*\(\d\)(\s*\([a-f]\))?)[\s.:-]*",
+    re.IGNORECASE,
+)
+
+#: A black box taller than this many letter heights is a dark design area,
+#: not a cover for one line of text.
+MAX_BLACK_BOX_HEIGHT = 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +299,7 @@ class TextSpan:
     opacity: float
     seqno: int
     luma: float
+    chars: tuple = ()  # ((character, bbox), ...)
 
     @property
     def is_visible(self) -> bool:
@@ -243,6 +311,7 @@ class FillBox:
     rect: tuple
     seqno: int
     luma: float
+    opacity: float = 1.0
 
 
 @dataclass
@@ -313,6 +382,7 @@ def _collect_spans(page: "pymupdf.Page") -> list[TextSpan]:
                 opacity=float(s.get("opacity", 1.0)),
                 seqno=int(s.get("seqno", -1)),
                 luma=text_color_luminance(s.get("color")),
+                chars=tuple((chr(c[0]), tuple(c[3])) for c in s.get("chars", ())),
             )
         )
     return spans
@@ -337,6 +407,7 @@ def _fill_boxes(
                 rect=(r.x0, r.y0, r.x1, r.y1),
                 seqno=seqno,
                 luma=fill_luminance(d["fill"]),
+                opacity=float(d.get("fill_opacity") or 1.0),
             )
         )
     # Stacked identical boxes (e.g. a double-painted rect) are one box.
@@ -381,6 +452,161 @@ def _has_visible_copy(span: TextSpan, box: FillBox, visible_index: dict) -> bool
     return False
 
 
+class Rendered:
+    """Grey rendering of a page: what a reader sees, annotations included."""
+
+    def __init__(self, page: "pymupdf.Page", zoom: float | None = None):
+        area = max(page.rect.width * page.rect.height, 1.0)
+        zoom = zoom or min(RENDER_ZOOM, (MAX_PIXELS / area) ** 0.5)
+        pix = page.get_pixmap(
+            matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY, alpha=False, annots=True
+        )
+        self.zoom, self.width, self.height, self.stride = zoom, pix.width, pix.height, pix.stride
+        self.x0, self.y0 = pix.x, pix.y
+        self.samples = bytes(pix.samples)
+
+    def is_dark(self, x: float, y: float, limit: float) -> bool:
+        px, py = int(x * self.zoom) - self.x0, int(y * self.zoom) - self.y0
+        return 0 <= px < self.width and 0 <= py < self.height and self.samples[py * self.stride + px] <= limit
+
+    def extremes(self, bbox: Sequence[float], inset: float = 0.1) -> tuple[int, int] | None:
+        """(darkest, brightest) grey value inside *bbox*, or None if it is too small or off the page."""
+        dx, dy = (bbox[2] - bbox[0]) * inset, (bbox[3] - bbox[1]) * inset
+        x0 = max(int((bbox[0] + dx) * self.zoom) - self.x0, 0)
+        x1 = min(int((bbox[2] - dx) * self.zoom) - self.x0, self.width)
+        y0 = max(int((bbox[1] + dy) * self.zoom) - self.y0, 0)
+        y1 = min(int((bbox[3] - dy) * self.zoom) - self.y0, self.height)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return None
+        rows = [self.samples[y * self.stride + x0 : y * self.stride + x1] for y in range(y0, y1)]
+        return min(map(min, rows)), max(map(max, rows))
+
+
+def _joined(chars: Sequence[tuple]) -> str:
+    return "".join(c for c, _ in chars)
+
+
+def _solid(chars: Sequence[tuple]) -> int:
+    return sum(c.isalnum() for c, _ in chars)
+
+
+def _is_label(text: str) -> bool:
+    return LABEL.fullmatch(text.strip()) is not None
+
+
+def _bounds(rects: Sequence[tuple]) -> tuple:
+    return (min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects))
+
+
+def _covered_chars(span: TextSpan, box: FillBox, min_overlap: float, shown: Rendered) -> list[tuple]:
+    """Characters of *span* hidden by *box*.
+
+    Measured per character, so a box over one name in a long line counts. An
+    opaque box that leaves the letters readable was blended in like a marker
+    pen ("multiply") and hides nothing.
+    """
+    if overlap_fraction(span.bbox, box.rect) == 0.0:
+        return []
+    hit = [(c, b) for c, b in span.chars if overlap_fraction(b, box.rect) >= min_overlap]
+    if _solid(hit) < (1 if len(hit) == len(span.chars) else MIN_HIDDEN_CHARS):
+        return []  # nothing, a single letter of a word, or only punctuation
+    if _is_label(_joined(hit)):
+        return []
+    if not _unreadable(hit, shown, READABLE_RANGE if box.opacity >= 0.95 else 2 * READABLE_RANGE):
+        return []
+    return hit
+
+
+def _unreadable(chars: Sequence[tuple], shown: Rendered, readable: int = READABLE_RANGE) -> bool:
+    """False if most of the letters stand out clearly on the rendered page."""
+    seen = [e for c, b in chars if c.isalnum() and (e := shown.extremes(b))]
+    return not seen or sum(hi - lo >= readable for lo, hi in seen) <= len(seen) / 2
+
+
+def _blacked_out(span: TextSpan, shown: Rendered, max_fill_luma: float) -> list[tuple]:
+    """Characters that can be extracted but show only a flat dark patch on the page.
+
+    This does not ask what was painted over them, so it also sees pen
+    strokes, stamps, pictures and annotations.
+    """
+    out = []
+    for c, b in span.chars:
+        if c.isalnum():
+            e = shown.extremes(b)
+            if e and e[1] - e[0] <= FLAT_RANGE and e[1] <= max_fill_luma * 255:
+                out.append((c, b))
+    return out
+
+
+def _painted_later(page: "pymupdf.Page") -> list[tuple]:
+    """(rect, paint order) of everything that can cover text.
+
+    Pictures and annotations have no paint order here, so they count as last.
+    """
+    out = []
+    for d in page.get_drawings() or ():
+        half = float(d.get("width") or 0) / 2 if d.get("type") in ("s", "fs") else 0.0
+        q = d["rect"]
+        out.append(((q.x0 - half, q.y0 - half, q.x1 + half, q.y1 + half), d.get("seqno", sys.maxsize)))
+    out.extend((tuple(i["bbox"]), sys.maxsize) for i in page.get_image_info() or ())
+    out.extend((tuple(a.rect), sys.maxsize) for a in page.annots() or ())
+    return out
+
+
+def _covered_scans(doc: "pymupdf.Document", page: "pymupdf.Page", shown: Rendered, max_fill_luma: float) -> list[tuple]:
+    """Scans that still hold content where the page shows a dark box.
+
+    The placed picture is rendered alone and compared, tile by tile, with the
+    page. No OCR: a tile counts when the picture has ink there and the page
+    shows one flat dark colour. Returns (rect, tiles, covers_most_of_page).
+    """
+    out = []
+    page_area = max(page.rect.width * page.rect.height, 1e-9)
+    for info in page.get_image_info(xrefs=True) or ():
+        a, b, c, d = info["transform"][:4]
+        x0, y0, x1, y1 = info["bbox"]
+        if info.get("has-mask") or not info.get("xref") or min(x1 - x0, y1 - y0) < 8 * TILE:
+            continue
+        if a <= 0 or d <= 0 or abs(b) > 1e-3 * a or abs(c) > 1e-3 * d:
+            continue  # rotated or mirrored placement: not compared
+        dark = []
+        y = max(y0, page.rect.y0)
+        while y + TILE <= min(y1, page.rect.y1):
+            x = max(x0, page.rect.x0)
+            while x + TILE <= min(x1, page.rect.x1):
+                m = TILE_MARGIN
+                e = (
+                    shown.extremes((x - m, y - m, x + TILE + m, y + TILE + m), 0)
+                    if shown.is_dark(x + TILE / 2, y + TILE / 2, max_fill_luma * 255)
+                    else None
+                )
+                if e and e[1] - e[0] <= FLAT_RANGE and e[1] <= max_fill_luma * 255:
+                    dark.append((x, y, x + TILE, y + TILE))
+                x += TILE
+            y += TILE
+        if len(dark) < MIN_HIDDEN_TILES:
+            continue
+        with pymupdf.open() as alone:
+            sheet = alone.new_page(width=page.rect.width, height=page.rect.height)
+            try:
+                pix = pymupdf.Pixmap(doc, info["xref"])
+                if pix.n > 3 or pix.alpha:
+                    pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                while pix.width > 3 * shown.width and pix.height > 3 * shown.height:
+                    pix.shrink(1)
+                sheet.insert_image(info["bbox"], pixmap=pix, keep_proportion=False)
+                picture = Rendered(sheet, shown.zoom)
+            except Exception:  # MuPDF raises its own classes for odd colour spaces or sizes
+                continue  # this picture cannot be compared
+        if sorted(picture.samples[:: 97])[len(picture.samples[:: 97]) // 2] < PAPER_LUMA * 255:
+            continue  # a photo or a dark design, not paper
+        inked = [t for t in dark if (e := picture.extremes(t, 0)) and e[1] - e[0] >= INK_RANGE]
+        if len(inked) >= MIN_HIDDEN_TILES:
+            share = (x1 - x0) * (y1 - y0) / page_area
+            out.append((_bounds(inked), len(inked), share >= 0.5))
+    return out
+
+
 def _overlaps_any(bbox: Sequence[float], rects: Sequence[tuple], threshold: float) -> bool:
     # Strict '>' on purpose: the pale-text exclusions pass threshold 0.0,
     # and a zero-overlap rect must NOT count as "something behind it".
@@ -390,9 +616,12 @@ def _overlaps_any(bbox: Sequence[float], rects: Sequence[tuple], threshold: floa
 def scan_page(doc: "pymupdf.Document", page_number: int, file_label: str, opts: "Options") -> tuple[list[Finding], bool]:
     """Scan one 0-based page. Returns (findings, image_only)."""
     page = doc[page_number]
+    if page.rotation:
+        page.set_rotation(0)  # in memory only: text, boxes and pixels share one coordinate system
     spans = _collect_spans(page)
     boxes = _fill_boxes(page, opts.max_fill_luma, opts.min_fill_opacity)
     images = _page_images(page)
+    shown = Rendered(page)
     findings: list[Finding] = []
     visible = [s for s in spans if s.is_visible]
     visible_index: dict[str, list] = {}
@@ -400,16 +629,19 @@ def scan_page(doc: "pymupdf.Document", page_number: int, file_label: str, opts: 
         visible_index.setdefault(_norm(s.text), []).append((s.bbox, s.seqno))
     page_rect = (page.rect.x0, page.rect.y0, page.rect.x1, page.rect.y1)
 
-    # 1. Extractable text under a later-drawn covering box (confirmed).
+    # 1a. Extractable text under a later-drawn covering box (confirmed).
+    reported: set[tuple] = set()
+    painted = _painted_later(page)
     for box in boxes:
         covered = [
-            s
+            hit
             for s in visible
             if box.seqno > s.seqno
-            and overlap_fraction(s.bbox, box.rect) >= opts.min_overlap
+            and (hit := _covered_chars(s, box, opts.min_overlap, shown))
             and not _has_visible_copy(s, box, visible_index)
         ]
         if covered:
+            reported.update(b for hit in covered for _, b in hit)
             findings.append(
                 Finding(
                     kind=KIND_COVERED,
@@ -417,10 +649,53 @@ def scan_page(doc: "pymupdf.Document", page_number: int, file_label: str, opts: 
                     file=file_label,
                     page=page_number + 1,
                     rect=box.rect,
-                    text=_sample(s.text for s in covered),
+                    text=_sample(_joined(hit) for hit in covered),
                     detail=f"{len(covered)} extractable text run(s) still recoverable under covering box",
                 )
             )
+
+    # 1b. Text that can be extracted while the page shows only a dark patch,
+    # whatever covers it: pen strokes, stamps, pictures, or a box over the
+    # OCR layer of a scan (confirmed). Same-colour text is check 4a.
+    for s in spans:
+        if not s.is_visible and not _overlaps_any(s.bbox, images, OCR_OVERLAP):
+            continue  # never rendered in the first place: check 3
+        gone = [(c, b) for c, b in _blacked_out(s, shown, opts.max_fill_luma) if b not in reported]
+        if len(gone) < MIN_HIDDEN_CHARS:
+            continue
+        above = [q for q, seq in painted if seq > s.seqno and overlap_fraction(s.bbox, q) > 0]
+        gone = [(c, b) for c, b in gone if any(overlap_fraction(b, q) > 0 for q in above)]
+        twins = [v for v in visible if v.seqno != s.seqno and _norm(v.text) == _norm(s.text)]
+        if any(overlap_fraction(v.bbox, s.bbox) > 0 and not _unreadable(v.chars, shown) for v in twins):
+            continue  # the same words are readable right there (shadow, double print)
+        if len(gone) >= MIN_HIDDEN_CHARS and not _is_label(_joined(gone)):
+            reported.update(b for _, b in s.chars)
+            lo, hi = s.chars.index(gone[0]), s.chars.index(gone[-1])
+            findings.append(
+                Finding(
+                    kind=KIND_COVERED,
+                    severity=SEVERITY_CONFIRMED,
+                    file=file_label,
+                    page=page_number + 1,
+                    rect=_bounds([b for _, b in gone]),
+                    text=excerpt(_joined(s.chars[lo : hi + 1])),
+                    detail=f"{len(gone)} character(s) extractable although the page shows only a dark patch there",
+                )
+            )
+
+    # 1c. A box over a scan: the picture underneath is untouched.
+    for rect, tiles, whole_page in _covered_scans(doc, page, shown, opts.max_fill_luma):
+        findings.append(
+            Finding(
+                kind=KIND_COVERED_IMAGE,
+                severity=SEVERITY_CONFIRMED if whole_page else SEVERITY_WARNING,
+                file=file_label,
+                page=page_number + 1,
+                rect=rect,
+                text="",
+                detail=f"the picture still has content in {tiles} spot(s) that the page shows as a dark box",
+            )
+        )
 
     # 2. Redaction annotations that were never applied (confirmed).
     for annot in page.annots(types=[pymupdf.PDF_ANNOT_REDACT]) or ():
@@ -467,26 +742,38 @@ def scan_page(doc: "pymupdf.Document", page_number: int, file_label: str, opts: 
             )
         )
 
-    # 4a. Camouflaged text: same colour as a box behind/around it,
-    # regardless of paint order (warning).
+    # 4a. Text in the colour of the box behind it. On a black box this is the
+    # "black highlighter" of a word processor, a real redaction attempt
+    # (confirmed). On any other colour it is only suspicious (warning).
     for box in boxes:
-        camouflaged = [
-            s
+        same = [
+            hit
             for s in visible
             if box.seqno <= s.seqno
-            and overlap_fraction(s.bbox, box.rect) >= opts.min_overlap
             and abs(s.luma - box.luma) <= CAMOUFLAGE_DELTA
+            and overlap_fraction(s.bbox, box.rect) > 0
+            and (hit := [(c, b) for c, b in s.chars if overlap_fraction(b, box.rect) >= opts.min_overlap and b not in reported])
+            and _solid(hit) >= MIN_HIDDEN_CHARS
+            and not _is_label(_joined(hit))
+            and _unreadable(hit, shown)
         ]
-        if camouflaged:
+        if same:
+            letter = max(b[3] - b[1] for hit in same for _, b in hit)
+            black = box.luma <= BLACK_LUMA and box.rect[3] - box.rect[1] <= MAX_BLACK_BOX_HEIGHT * letter
+            reported.update(b for hit in same for _, b in hit)
             findings.append(
                 Finding(
-                    kind=KIND_CAMOUFLAGE,
-                    severity=SEVERITY_WARNING,
+                    kind=KIND_COVERED if black else KIND_CAMOUFLAGE,
+                    severity=SEVERITY_CONFIRMED if black else SEVERITY_WARNING,
                     file=file_label,
                     page=page_number + 1,
                     rect=box.rect,
-                    text=_sample(s.text for s in camouflaged),
-                    detail=f"{len(camouflaged)} text run(s) painted the same colour as the box behind them (never visible)",
+                    text=_sample(_joined(hit) for hit in same),
+                    detail=(
+                        f"{len(same)} black text run(s) on a black box (never visible, still extractable)"
+                        if black
+                        else f"{len(same)} text run(s) painted the same colour as the box behind them (never visible)"
+                    ),
                 )
             )
 
@@ -534,6 +821,7 @@ def scan_page(doc: "pymupdf.Document", page_number: int, file_label: str, opts: 
             s
             for s in visible
             if overlap_fraction(s.bbox, image_rect) >= opts.min_overlap
+            and not all(b in reported for _, b in s.chars)
         ]
         if under:
             findings.append(
@@ -743,6 +1031,47 @@ def resolve_files(
     return sorted(files), unmatched, excluded
 
 
+def _worker(pipe) -> None:
+    while (job := pipe.recv()) is not None:
+        try:
+            pipe.send((scan_file(*job), None))
+        except Exception as exc:  # unreadable/corrupt PDFs fail the scan
+            pipe.send((None, f"{exc.__class__.__name__}: {exc}"))
+
+
+class FileScanner:
+    """Runs scan_file in a second process, because one odd page can keep the renderer busy for hours.
+
+    A file that takes longer than FILE_TIMEOUT is an error, not a pass.
+    """
+
+    def __init__(self) -> None:
+        self.process = None
+
+    def scan(self, path: Path, label: str, opts: "Options") -> tuple:
+        if self.process is None:
+            self.pipe, child = multiprocessing.Pipe()
+            self.process = multiprocessing.Process(target=_worker, args=(child,), daemon=True)
+            self.process.start()
+            child.close()
+        self.pipe.send((path, label, opts))
+        try:
+            if self.pipe.poll(FILE_TIMEOUT):
+                return self.pipe.recv()
+            error = f"no result after {FILE_TIMEOUT} s"
+        except (EOFError, OSError):
+            error = "the PDF library crashed on this file"
+        self.close()
+        return None, error
+
+    def close(self) -> None:
+        if self.process is not None:
+            self.process.kill()
+            self.process.join()
+            self.pipe.close()
+            self.process = None
+
+
 def scan(
     base_dir: Path,
     patterns: Sequence[str],
@@ -761,17 +1090,19 @@ def scan(
         # scan -- this holds for the default glob too (the action always
         # passes it), so it lives outside the strict_patterns gate.
         result.errors.append("excludes removed every file matched by the patterns")
+    scanner = FileScanner()
     for path in files:
         label = path.relative_to(base_dir).as_posix() if path.is_relative_to(base_dir) else str(path)
-        try:
-            findings, image_only, pages = scan_file(path, label, opts)
-        except Exception as exc:  # unreadable/corrupt PDFs fail the scan
-            result.errors.append(f"{label}: cannot scan ({exc.__class__.__name__}: {exc})")
+        found, error = scanner.scan(path, label, opts)
+        if error:
+            result.errors.append(f"{label}: cannot scan ({error})")
             continue
+        findings, image_only, pages = found
         result.files_scanned += 1
         result.pages_scanned += pages
         result.findings.extend(findings)
         result.image_only_pages.extend(image_only)
+    scanner.close()
     return result
 
 
