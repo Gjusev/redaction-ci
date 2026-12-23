@@ -4,6 +4,35 @@ All notable changes to Redaction-CI are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-23
+
+### Fixed
+
+- **A box over part of a line was missed.** Overlap was measured on the whole
+  text run, so covering one name in a long sentence passed as clean. It is now
+  measured per letter. If you used v0.2.1 or older, scan your PDFs again.
+- Marker pens in green, red or blue were reported as redactions although the
+  text is readable.
+- Text covered only at punctuation marks, and labels such as "Redacted" printed
+  on a box, are no longer reported.
+
+### Added
+
+- Text hidden by a pen stroke, a stamp, a picture or an annotation, found by
+  comparing the rendered page with the text that can be copied.
+- Black text on a black box is now `confirmed` (it was a warning).
+- **`covered-image` (confirmed)**: a box drawn over a scan while the picture
+  underneath is intact.
+- A box over the OCR layer of a scan.
+- A time limit of 120 seconds per file. A file that takes longer is an error
+  (exit 2), not a pass.
+- `benchmark/`: a generator for PDFs with known answers, and a score script.
+
+### Changed
+
+- Pages are rendered now, so a scan takes longer: about 0.1 s per page on my
+  laptop.
+
 ## [0.2.1] — 2026-10-30
 
 ### Changed

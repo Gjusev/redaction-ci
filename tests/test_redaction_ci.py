@@ -20,6 +20,7 @@ OPTS = rci.Options()
 
 #: Expected severity per kind — a severity regression must fail the suite.
 KIND_SEVERITY = {
+    rci.KIND_COVERED_IMAGE: rci.SEVERITY_CONFIRMED,
     rci.KIND_COVERED: rci.SEVERITY_CONFIRMED,
     rci.KIND_UNAPPLIED: rci.SEVERITY_CONFIRMED,
     rci.KIND_INCREMENTAL: rci.SEVERITY_CONFIRMED,
@@ -38,15 +39,22 @@ EXPECTATIONS = {
     "invisible-text.pdf": ({rci.KIND_INVISIBLE: 1}, 0),
     "image-only.pdf": ({}, 1),
     "ocr-legit.pdf": ({}, 0),  # invisible OCR words over an image = legit
-    "black-on-black.pdf": ({rci.KIND_CAMOUFLAGE: 1}, 0),
+    "black-on-black.pdf": ({rci.KIND_COVERED: 1}, 0),  # black text on a black box
     "off-page.pdf": ({rci.KIND_OFFPAGE: 1}, 0),
     "unapplied-redact.pdf": ({rci.KIND_UNAPPLIED: 1}, 0),
-    "image-over-text.pdf": ({rci.KIND_IMAGE_COVER: 1}, 0),
+    "image-over-text.pdf": ({rci.KIND_COVERED: 1}, 0),  # the page shows a flat patch
     "white-redraw.pdf": ({}, 0),  # same text visibly redrawn on the panel
     "stacked-boxes.pdf": ({rci.KIND_COVERED: 1}, 0),  # duplicate boxes deduped
     "form-value.pdf": ({rci.KIND_FORM_VALUE: 1}, 0),
     "attachment.pdf": ({rci.KIND_ATTACHMENT: 1}, 0),
     "incremental-leftover.pdf": ({rci.KIND_INCREMENTAL: 1}, 0),
+    "partial-line.pdf": ({rci.KIND_COVERED: 1}, 0),
+    "thick-line.pdf": ({rci.KIND_COVERED: 1}, 0),
+    "ink-annotation.pdf": ({rci.KIND_COVERED: 1}, 0),
+    "scan-box.pdf": ({rci.KIND_COVERED_IMAGE: 1}, 1),
+    "scan-ocr-box.pdf": ({rci.KIND_COVERED: 1, rci.KIND_COVERED_IMAGE: 1}, 0),
+    "scan-burned.pdf": ({}, 1),  # the box is part of the picture
+    "marker-multiply.pdf": ({}, 0),  # a marker pen hides nothing
 }
 
 BUILDERS = dict(FIXTURES)
@@ -561,3 +569,16 @@ def test_result_json_shape():
     assert set(payload) == {"findings", "files_scanned", "pages_scanned", "image_only_pages", "errors"}
     assert set(payload["findings"][0]) == {"kind", "severity", "file", "page", "rect", "text", "detail"}
     assert payload["image_only_pages"] == [["scan.pdf", 1]]
+
+
+def test_slow_file_is_an_error_not_a_pass(tmp_path, monkeypatch):
+    FIXTURES["benign-redacted.pdf"](tmp_path / "slow.pdf")
+    monkeypatch.setattr(rci, "FILE_TIMEOUT", 0)
+    result = rci.scan(tmp_path, ["*.pdf"], [], OPTS)
+    assert result.files_scanned == 0
+    assert "no result after" in result.errors[0]
+
+
+def test_box_reports_only_the_hidden_words():
+    findings, _, _ = rci.scan_file(REPO / "fixtures" / "partial-line.pdf", "partial-line.pdf", OPTS)
+    assert findings[0].text == "Alex Example"
